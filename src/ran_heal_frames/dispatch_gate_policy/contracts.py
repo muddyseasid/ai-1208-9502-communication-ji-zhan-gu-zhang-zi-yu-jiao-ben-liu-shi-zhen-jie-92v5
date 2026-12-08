@@ -7,8 +7,10 @@ from enum import Enum
 from typing import Any
 
 from ran_heal_frames.corrupt_script_vault.contracts import VaultRecord
-from ran_heal_frames.tower_checkpoint_db.contracts import DispatchOrderRecord
-
+from ran_heal_frames.tower_checkpoint_db.contracts import (
+    DispatchOrderRecord,
+    LeaseCompletionResult,
+)
 
 class GateDecisionKind(str, Enum):
     EARLY_EMIT = "EARLY_EMIT"
@@ -28,6 +30,9 @@ class GateConfig:
         "rru_temp_read",
         "log_tail",
     )
+    # Completion-time arbitration for a station whose follow-on steps are not ready.
+    hold_lease_for_pending_followup: bool = True
+    min_hold_remaining_seconds: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -89,4 +94,18 @@ class GateSessionReport:
             "committed_orders": [item.to_dict() for item in self.committed_orders],
             "quarantined": [item.to_dict() for item in self.quarantined],
             "buffered_pending": self.buffered_pending,
+        }
+
+
+@dataclass(frozen=True)
+class GateCompletionReport:
+    """Result of confirming one committed order finished, plus its lease verdict."""
+
+    session_id: str
+    completion: LeaseCompletionResult
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "completion": self.completion.to_dict(),
         }

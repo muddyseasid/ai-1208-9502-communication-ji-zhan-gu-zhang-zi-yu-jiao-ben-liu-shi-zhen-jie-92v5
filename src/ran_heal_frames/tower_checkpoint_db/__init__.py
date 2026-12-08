@@ -4,9 +4,13 @@ from .contracts import (
     CheckpointDbError,
     DispatchOrderRecord,
     HealSessionCheckpoint,
+    LeaseArbitrationDecision,
+    LeaseCompletionAction,
+    LeaseCompletionResult,
     MutexLeaseConflictError,
     NeMutexLease,
     OptimisticLockError,
+    OrderNotFoundError,
     OrderStatus,
     QuarantineEntry,
     SessionNotFoundError,
@@ -14,6 +18,7 @@ from .contracts import (
     TopologyDriftError,
     TopologyPolicyRecord,
     TopologyVersionNotFoundError,
+    decode_json_dict,
 )
 from .service import TowerCheckpointStore
 
@@ -21,9 +26,13 @@ __all__ = [
     "CheckpointDbError",
     "DispatchOrderRecord",
     "HealSessionCheckpoint",
+    "LeaseArbitrationDecision",
+    "LeaseCompletionAction",
+    "LeaseCompletionResult",
     "MutexLeaseConflictError",
     "NeMutexLease",
     "OptimisticLockError",
+    "OrderNotFoundError",
     "OrderStatus",
     "QuarantineEntry",
     "SessionNotFoundError",
@@ -32,4 +41,5 @@ __all__ = [
     "TopologyPolicyRecord",
     "TopologyVersionNotFoundError",
     "TowerCheckpointStore",
+    "decode_json_dict",
 ]

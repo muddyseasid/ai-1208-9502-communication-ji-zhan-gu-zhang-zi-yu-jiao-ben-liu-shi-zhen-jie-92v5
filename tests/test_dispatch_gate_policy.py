@@ -314,3 +314,108 @@ class TestDispatchGatePolicy(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDispatchGateLeaseLifecycle(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="ran_gate_lease_")
+        self.store = TowerCheckpointStore(Path(self._tmp.name) / "gate.sqlite3")
+        self.store.ensure_default_topology(FALLBACK_DEFAULTS["default_topology"])
+        self.vault = CorruptScriptVault(store=self.store)
+        self.checker = NeConflictChecker(self.store)
+        self.gate = DispatchGatePolicy(self.store, self.checker, self.vault)
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self._tmp.cleanup()
+
+    def _open(self, session_id: str, ne_id: str):
+        cp = self.store.open_session(session_id, ne_id)
+        self.gate.register_session(session_id, ne_id, cp.locked_topology_version, cp.locked_policy_epoch)
+        return cp
+
+    def _seal_with_action(self, session_id: str, ne_id: str, seq: int = 1):
+        self.gate.process_event(
+            TestDispatchGatePolicy._event(
+                session_id, seq, ProtocolEventKind.HEAL_ACTION,
+                {"action_seq": seq, "ne_id": ne_id, "command": "reboot_bbu",
+                 "params": {"slot": 1}, "risk_level": "high"},
+            ), byte_watermark=seq * 60,
+        )
+        self.gate.process_event(
+            TestDispatchGatePolicy._event(
+                session_id, seq + 1, ProtocolEventKind.ROLLBACK_STEP,
+                {"for_action_seq": seq, "ne_id": ne_id, "rollback_command": "kpi_probe", "params": {}},
+            ), byte_watermark=seq * 60 + 20,
+        )
+        return self.gate.process_event(
+            TestDispatchGatePolicy._event(session_id, seq + 2, ProtocolEventKind.SESSION_SEAL, {"total_actions": seq}),
+            byte_watermark=seq * 60 + 40,
+        )
+
+    def test_seal_batch_step_confirmed_holds_then_last_confirmation_releases(self) -> None:
+        self._open("gate-lc-1", "gNB-BJ-001")
+        seal = self._seal_with_action("gate-lc-1", "gNB-BJ-001")
+        self.assertEqual(len(seal.committed_orders), 1)
+        order_id = seal.committed_orders[0].order_id
+        self.assertEqual(self.gate.pending_followup_orders("gate-lc-1"), (order_id,))
+
+        # The sole action of the seal is confirmed: the quota is freed at once.
+        first = self.gate.complete_order("gate-lc-1", order_id)
+        self.assertEqual(first.completion.action.value, "RELEASE")
+        self.assertEqual(first.completion.active_lease_count, 0)
+        self.assertEqual(self.gate.pending_followup_orders("gate-lc-1"), ())
+
+        # A repeat confirmation is idempotent and frees nothing further.
+        repeat = self.gate.complete_order("gate-lc-1", order_id)
+        self.assertEqual(repeat.completion.action.value, "RELEASE")
+        self.assertEqual(repeat.completion.released_lease, False)
+        self.assertEqual(repeat.completion.active_lease_count, 0)
+
+    def test_seal_batch_completion_does_not_strand_later_steps(self) -> None:
+        self._open("gate-batch-step", "gNB-BJ-001")
+        # Two disruptive actions on the same NE in one seal batch.
+        for seq in (1, 2):
+            self.gate.process_event(
+                TestDispatchGatePolicy._event(
+                    "gate-batch-step", seq, ProtocolEventKind.HEAL_ACTION,
+                    {"action_seq": seq, "ne_id": "gNB-BJ-001",
+                     "command": "reboot_bbu" if seq == 1 else "reset_rru",
+                     "params": {"slot": seq}, "risk_level": "high"},
+                ), byte_watermark=seq * 50,
+            )
+            self.gate.process_event(
+                TestDispatchGatePolicy._event(
+                    "gate-batch-step", seq + 2, ProtocolEventKind.ROLLBACK_STEP,
+                    {"for_action_seq": seq, "ne_id": "gNB-BJ-001", "rollback_command": "kpi_probe", "params": {}},
+                ), byte_watermark=seq * 50 + 10,
+            )
+        seal = self.gate.process_event(
+            TestDispatchGatePolicy._event(
+                "gate-batch-step", 5, ProtocolEventKind.SESSION_SEAL, {"total_actions": 2}
+            ), byte_watermark=300,
+        )
+        self.assertEqual(len(seal.committed_orders), 2)
+        ids = [o.order_id for o in seal.committed_orders]
+        # Only the last disruptive step can still keep the lease alive.
+        self.assertEqual(self.gate.pending_followup_orders("gate-batch-step"), (ids[1],))
+
+        # Confirming the first step hands the station to its successor, which holds.
+        outcome = self.gate.complete_order("gate-batch-step", ids[0])
+        self.assertEqual(outcome.completion.action.value, "HOLD")
+        self.assertEqual(self.gate.pending_followup_orders("gate-batch-step"), (ids[1],))
+        self.assertEqual(outcome.completion.active_lease_count, 1)
+
+        # Confirming the final step frees the slot: nothing follows it.
+        final = self.gate.complete_order("gate-batch-step", ids[1])
+        self.assertEqual(final.completion.action.value, "RELEASE")
+        self.assertEqual(final.completion.active_lease_count, 0)
+        self.assertEqual(self.gate.pending_followup_orders("gate-batch-step"), ())
+
+    def test_waiting_demand_makes_a_sealed_station_yield_immediately(self) -> None:
+        self._open("gate-wait", "gNB-BJ-001")
+        seal = self._seal_with_action("gate-wait", "gNB-BJ-001")
+        order_id = seal.committed_orders[0].order_id
+        outcome = self.gate.complete_order("gate-wait", order_id, waiting_demand=1)
+        self.assertEqual(outcome.completion.action.value, "RELEASE")
+        self.assertEqual(outcome.completion.active_lease_count, 0)

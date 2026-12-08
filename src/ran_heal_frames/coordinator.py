@@ -312,6 +312,32 @@ class RanHealPipeline:
                 "session_checkpoint": self.store.get_session(session_id).to_dict(),
             }
 
+    def complete_order(
+        self,
+        session_id: str,
+        order_id: str,
+        *,
+        followup_pending: bool | None = None,
+        waiting_demand: int = 0,
+    ) -> dict[str, Any]:
+        """Confirm a committed order finished; arbitrate its NE lease and cluster slot."""
+        with self._lock:
+            if session_id not in self._sessions:
+                raise SessionNotRegisteredError(
+                    f"Session {session_id} not opened in pipeline"
+                )
+            report = self.gate.complete_order(
+                session_id,
+                order_id,
+                followup_pending=followup_pending,
+                waiting_demand=waiting_demand,
+            )
+            return {
+                "ok": True,
+                **report.to_dict(),
+                "pending_followup_orders": list(self.gate.pending_followup_orders(session_id)),
+            }
+
     def publish_topology(
         self,
         expected_version: int,

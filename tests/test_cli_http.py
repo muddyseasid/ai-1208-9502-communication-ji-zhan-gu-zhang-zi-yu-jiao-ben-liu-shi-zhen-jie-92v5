@@ -212,6 +212,73 @@ class TestCliAndHttpApi(unittest.TestCase):
         self.assertEqual(results["whole"], results["single_byte"])
         self.assertEqual(results["whole"], results["random"])
 
+    def test_http_order_completion_frees_slot_for_neighbor(self) -> None:
+        # gNB-BJ-001 takes the disruptive lease.
+        self._http_json(
+            "POST", "/api/v1/sessions", {"session_id": "lc-s1", "ne_id": "gNB-BJ-001"}
+        )
+        raw1 = build_sample_heal_stream("gNB-BJ-001", "reboot_bbu")
+        self._http_json(
+            "POST", "/api/v1/sessions/lc-s1/chunks",
+            {"chunk_b64": base64.b64encode(raw1).decode("ascii")},
+        )
+        _, fin1 = self._http_json("POST", "/api/v1/sessions/lc-s1/finish", {})
+        disruptive = [o for o in fin1["committed_orders"] if o["is_disruptive"]]
+        self.assertEqual(len(disruptive), 1)
+        order_id = disruptive[0]["order_id"]
+
+        # Neighbor gNB-BJ-002 cannot take a disruptive slot while the lease lives.
+        self._http_json(
+            "POST", "/api/v1/sessions", {"session_id": "lc-s2", "ne_id": "gNB-BJ-002"}
+        )
+        raw2 = build_sample_heal_stream("gNB-BJ-002", "reset_rru")
+        self._http_json(
+            "POST", "/api/v1/sessions/lc-s2/chunks",
+            {"chunk_b64": base64.b64encode(raw2).decode("ascii")},
+        )
+        _, fin2 = self._http_json("POST", "/api/v1/sessions/lc-s2/finish", {})
+        self.assertEqual(len(fin2["committed_orders"]), 1)
+        self.assertEqual(len(fin2["quarantined"]), 1)
+
+        # Confirming completion over HTTP releases the slot.
+        cst, comp = self._http_json(
+            "POST",
+            f"/api/v1/sessions/lc-s1/orders/{order_id}/complete",
+            {"followup_pending": False},
+        )
+        self.assertEqual(cst, 200)
+        self.assertEqual(comp["completion"]["action"], "RELEASE")
+        self.assertTrue(comp["completion"]["released_lease"])
+
+        ost, orders_body = self._http_json("GET", "/api/v1/orders")
+        self.assertEqual(ost, 200)
+        self.assertEqual(orders_body["active_leases"], [])
+
+        # A fresh session on the neighbor now commits its disruptive action.
+        self._http_json(
+            "POST", "/api/v1/sessions", {"session_id": "lc-s3", "ne_id": "gNB-BJ-002"}
+        )
+        self._http_json(
+            "POST", "/api/v1/sessions/lc-s3/chunks",
+            {"chunk_b64": base64.b64encode(raw2).decode("ascii")},
+        )
+        _, fin3 = self._http_json("POST", "/api/v1/sessions/lc-s3/finish", {})
+        self.assertEqual(len(fin3["committed_orders"]), 2)
+        self.assertEqual(len(fin3["quarantined"]), 0)
+
+    def test_http_complete_missing_order_returns_404(self) -> None:
+        self._http_json(
+            "POST", "/api/v1/sessions", {"session_id": "lc-miss", "ne_id": "gNB-BJ-003"}
+        )
+        st, _ = self._http_json(
+            "POST", "/api/v1/sessions/lc-miss/orders/WO-nope/complete", {}
+        )
+        self.assertEqual(st, 404)
+        st2, _ = self._http_json(
+            "POST", "/api/v1/sessions/not-opened/orders/WO-1-x/complete", {}
+        )
+        self.assertEqual(st2, 404)
+
     def test_http_unknown_route_and_missing_session_return_404(self) -> None:
         st_nf, _ = self._http_json("GET", "/api/v1/does-not-exist")
         self.assertEqual(st_nf, 404)

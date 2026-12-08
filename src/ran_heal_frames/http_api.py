@@ -17,6 +17,7 @@ from ran_heal_frames.cell_stream_mux import (
 from ran_heal_frames.coordinator import RanHealPipeline
 from ran_heal_frames.tower_checkpoint_db import (
     OptimisticLockError,
+    OrderNotFoundError,
     SessionNotFoundError,
     TopologyVersionNotFoundError,
 )
@@ -30,6 +31,7 @@ REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/sessions", "summary": "Open base-station self-healing SSE stream session"},
     {"method": "POST", "path": "/api/v1/sessions/<session_id>/chunks", "summary": "Feed incremental SSE chunk into session"},
     {"method": "POST", "path": "/api/v1/sessions/<session_id>/finish", "summary": "Finalize session EOF and retrieve report"},
+    {"method": "POST", "path": "/api/v1/sessions/<session_id>/orders/<order_id>/complete", "summary": "Confirm work-order completion and release its NE lease"},
     {"method": "GET", "path": "/api/v1/orders", "summary": "List committed safe work-orders and active NE leases"},
     {"method": "GET", "path": "/api/v1/quarantine", "summary": "List quarantined malformed or conflicting frames"},
 )
@@ -144,12 +146,36 @@ class RanHealRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.OK, {"ok": True, **result})
                     return
 
+            if (
+                len(parts) == 7
+                and parts[:3] == ["api", "v1", "sessions"]
+                and parts[4] == "orders"
+                and parts[6] == "complete"
+            ):
+                session_id, order_id = parts[3], parts[5]
+                body = self._read_json_body()
+                raw_followup = body.get("followup_pending")
+                followup = None if raw_followup is None else bool(raw_followup)
+                result = self.server.pipeline.complete_order(
+                    session_id,
+                    order_id,
+                    followup_pending=followup,
+                    waiting_demand=int(body.get("waiting_demand", 0) or 0),
+                )
+                self._send_json(HTTPStatus.OK, result)
+                return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Route not found: {path}"})
         except (ValueError, KeyError, json.JSONDecodeError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
         except (OptimisticLockError, SessionAlreadyOpenError) as exc:
             self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
-        except (SessionNotFoundError, SessionNotRegisteredError, TopologyVersionNotFoundError) as exc:
+        except (
+            SessionNotFoundError,
+            SessionNotRegisteredError,
+            TopologyVersionNotFoundError,
+            OrderNotFoundError,
+        ) as exc:
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
         except BufferQuotaExceededError as exc:
             self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": str(exc)})

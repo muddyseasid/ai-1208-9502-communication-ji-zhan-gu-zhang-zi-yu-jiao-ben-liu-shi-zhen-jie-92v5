@@ -74,3 +74,12 @@ multibyte_utf8_stitch           tower_checkpoint_db (SQLite WAL)
 3. 流式分块依次穿过 `multibyte_utf8_stitch`、`sse_frame_lexer`、`heal_script_fsm`，生成带版本上下文的协议事件。
 4. `ne_conflict_checker` 严格依据 `V` 加载邻区白名单并检查当前活跃互斥租约。
 5. `dispatch_gate_policy` 在最终落盘前向 `tower_checkpoint_db` 发起带版本断言的原子事务：若活跃版本仍为 `V` 且无邻区互斥冲突，则以幂等键落盘工单并写入租约；若版本已变更或回滚，则将未提交高危帧全部转入 `corrupt_script_vault` 隔离，同时将历史已吐出的只读诊断事件与未提交动作边界清晰分离。
+
+## 4. 互斥租约生命周期
+
+`ne_mutex_leases` 以站点为主键，同一站点至多一条活跃租约：
+
+1. **提交即占位/沿用**（`commit_dispatch_order_atomic`）：高危工单在 `BEGIN IMMEDIATE` 事务内检查邻区与集群名额；若本站已被任一会话持有活跃租约，新工单直接接管该租约（旧工单转 `ROLLED_BACK`），不额外占用名额，避免同站后续复位被自身历史租约卡住。跨站仍受 Xn 邻区互斥与集群上限约束。
+2. **完工腾位**（`complete_dispatch_order_atomic`）：确认完工后默认立即释放本站租约并归还集群名额。
+3. **未就绪仲裁**：完工时若存在排在后面的同站高危步骤尚未确认，且租约仍有 TTL 剩余，系统保留租约（`HOLD`）以保护正在恢复的本站；一旦有其他站点等待名额（`waiting_demand > 0`），立即释放（`RELEASE`），避免拖住待修站。保留期限受租约 TTL 约束，到期自动回收并同步将对应工单标记为 `ROLLED_BACK`。
+4. **幂等与记录完整**：重复确认返回既有结论；同一时刻被拦下的多条指令以“时间片 + 同一时间片内序号”生成唯一隔离记录编号，逐条入库，不因主键冲突丢失。

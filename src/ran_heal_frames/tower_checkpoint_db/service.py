@@ -13,9 +13,13 @@ from typing import Any, Iterable
 from .contracts import (
     DispatchOrderRecord,
     HealSessionCheckpoint,
+    LeaseArbitrationDecision,
+    LeaseCompletionAction,
+    LeaseCompletionResult,
     MutexLeaseConflictError,
     NeMutexLease,
     OptimisticLockError,
+    OrderNotFoundError,
     OrderStatus,
     QuarantineEntry,
     SessionNotFoundError,
@@ -70,7 +74,9 @@ CREATE TABLE IF NOT EXISTS dispatch_orders (
     topology_version INTEGER NOT NULL,
     risk_level TEXT NOT NULL,
     status TEXT NOT NULL,
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    is_disruptive INTEGER NOT NULL DEFAULT 0,
+    lease_reused INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS ne_mutex_leases (
@@ -92,9 +98,23 @@ CREATE TABLE IF NOT EXISTS quarantine_records (
     byte_offset INTEGER NOT NULL,
     raw_excerpt TEXT NOT NULL,
     detail TEXT NOT NULL,
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    entry_tick INTEGER NOT NULL DEFAULT 0,
+    entry_seq INTEGER NOT NULL DEFAULT 0
 );
 """
+
+# Columns added after the initial snapshot; applied by _configure_wal so that a
+# database created by an earlier version is upgraded in place.
+DISPATCH_ORDER_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("is_disruptive", "INTEGER NOT NULL DEFAULT 0"),
+    ("lease_reused", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+QUARANTINE_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("entry_tick", "INTEGER NOT NULL DEFAULT 0"),
+    ("entry_seq", "INTEGER NOT NULL DEFAULT 0"),
+)
 
 
 class TowerCheckpointStore:
@@ -120,6 +140,21 @@ class TowerCheckpointStore:
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.executescript(SCHEMA_SQL)
+            self._migrate_dispatch_orders_unlocked()
+
+    def _migrate_dispatch_orders_unlocked(self) -> None:
+        for table, migrations in (
+            ("dispatch_orders", DISPATCH_ORDER_MIGRATIONS),
+            ("quarantine_records", QUARANTINE_MIGRATIONS),
+        ):
+            existing = {
+                str(row["name"])
+                for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            for column, ddl in migrations:
+                if column in existing:
+                    continue
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
     def close(self) -> None:
         with self._lock:
@@ -455,6 +490,22 @@ class TowerCheckpointStore:
                 and str(row["state"]) == SessionState.OPEN.value
             )
 
+    def _expire_leases_unlocked(self, now_ts: float) -> None:
+        """Delete leases whose TTL elapsed, and drop orders they were held for."""
+        expired = self._conn.execute(
+            "SELECT ne_id, order_id FROM ne_mutex_leases WHERE expires_at <= ?",
+            (float(now_ts),),
+        ).fetchall()
+        if not expired:
+            return
+        self._conn.execute("DELETE FROM ne_mutex_leases WHERE expires_at <= ?", (float(now_ts),))
+        expired_order_ids = [str(row["order_id"]) for row in expired]
+        self._conn.execute(
+            f"UPDATE dispatch_orders SET status = ? WHERE order_id IN ({','.join('?' for _ in expired_order_ids)}) "
+            "AND status = ?",
+            (OrderStatus.ROLLED_BACK.value, *expired_order_ids, OrderStatus.COMMITTED.value),
+        )
+
     def list_active_leases(self, now_ts: float | None = None) -> list[NeMutexLease]:
         cutoff = time.time() if now_ts is None else float(now_ts)
         with self._lock:
@@ -553,28 +604,71 @@ class TowerCheckpointStore:
                 order_digest = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()[:12]
                 order_id = f"WO-{active_ver}-{order_digest}"
 
+                lease_reused = False
                 if is_disruptive:
-                    self._conn.execute("DELETE FROM ne_mutex_leases WHERE expires_at <= ?", (now,))
-                    check_nodes = [ne_id, *topo.neighbors_of(ne_id)]
-                    placeholders = ",".join("?" for _ in check_nodes)
-                    conflict_row = self._conn.execute(
-                        f"SELECT ne_id, session_id, order_id FROM ne_mutex_leases "
-                        f"WHERE ne_id IN ({placeholders}) AND session_id != ?",
-                        (*check_nodes, session_id),
+                    self._expire_leases_unlocked(now)
+
+                    # Same-station continuation: a prior committed action on this NE may
+                    # still hold the lease (e.g. a rolled-back step awaiting another reset).
+                    # A later reset from another session on the same NE may take it over;
+                    # cross-NE neighbor exclusion and the cluster ceiling still apply.
+                    own_lease = self._conn.execute(
+                        "SELECT * FROM ne_mutex_leases WHERE ne_id = ? AND session_id = ?",
+                        (ne_id, session_id),
                     ).fetchone()
-                    if conflict_row is not None:
-                        raise MutexLeaseConflictError(
-                            f"NE {ne_id} blocked by active lease on {conflict_row['ne_id']} "
-                            f"(order {conflict_row['order_id']})"
-                        )
-                    active_count_row = self._conn.execute(
-                        "SELECT COUNT(*) AS cnt FROM ne_mutex_leases WHERE session_id != ?",
-                        (session_id,),
-                    ).fetchone()
-                    if int(active_count_row["cnt"]) >= topo.max_cluster_disruptive:
+                    takeover_row = None
+                    if own_lease is None:
+                        takeover_row = self._conn.execute(
+                            "SELECT * FROM ne_mutex_leases WHERE ne_id = ? AND session_id != ?",
+                            (ne_id, session_id),
+                        ).fetchone()
+
+                    neighbors = topo.neighbors_of(ne_id)
+                    check_nodes = list(neighbors)
+                    if check_nodes:
+                        placeholders = ",".join("?" for _ in check_nodes)
+                        conflict_row = self._conn.execute(
+                            f"SELECT ne_id, session_id, order_id FROM ne_mutex_leases "
+                            f"WHERE ne_id IN ({placeholders}) AND session_id != ?",
+                            (*check_nodes, session_id),
+                        ).fetchone()
+                        if conflict_row is not None:
+                            raise MutexLeaseConflictError(
+                                f"NE {ne_id} blocked by active lease on Xn neighbor {conflict_row['ne_id']} "
+                                f"(order {conflict_row['order_id']})"
+                            )
+
+                    occupying = {
+                        str(row["ne_id"])
+                        for row in self._conn.execute(
+                            "SELECT ne_id FROM ne_mutex_leases WHERE session_id != ?",
+                            (session_id,),
+                        ).fetchall()
+                    }
+                    if takeover_row is not None:
+                        occupying.discard(ne_id)
+                    if len(occupying) >= topo.max_cluster_disruptive:
                         raise MutexLeaseConflictError(
                             f"Cluster disruptive quota {topo.max_cluster_disruptive} reached"
                         )
+
+                    if takeover_row is not None:
+                        self._conn.execute(
+                            "UPDATE dispatch_orders SET status = ? WHERE order_id = ? AND status = ?",
+                            (
+                                OrderStatus.ROLLED_BACK.value,
+                                str(takeover_row["order_id"]),
+                                OrderStatus.COMMITTED.value,
+                            ),
+                        )
+                        self._conn.execute(
+                            "DELETE FROM ne_mutex_leases WHERE ne_id = ? AND session_id != ?",
+                            (ne_id, session_id),
+                        )
+                        lease_reused = True
+                    elif own_lease is not None:
+                        lease_reused = True
+
                     self._conn.execute(
                         """
                         INSERT OR REPLACE INTO ne_mutex_leases (
@@ -594,8 +688,9 @@ class TowerCheckpointStore:
                     """
                     INSERT INTO dispatch_orders (
                         order_id, idempotency_key, session_id, ne_id, action_seq, command,
-                        params_json, rollback_json, topology_version, risk_level, status, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        params_json, rollback_json, topology_version, risk_level, status, created_at,
+                        is_disruptive, lease_reused
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         order_id,
@@ -610,6 +705,8 @@ class TowerCheckpointStore:
                         risk_level,
                         OrderStatus.COMMITTED.value,
                         now,
+                        1 if is_disruptive else 0,
+                        1 if lease_reused else 0,
                     ),
                 )
                 new_bytes = max(int(sess["byte_watermark"]), int(byte_watermark))
@@ -637,6 +734,7 @@ class TowerCheckpointStore:
     def _row_to_order(
         self, row: sqlite3.Row, status_override: OrderStatus | None = None
     ) -> DispatchOrderRecord:
+        columns = row.keys()
         return DispatchOrderRecord(
             order_id=str(row["order_id"]),
             idempotency_key=str(row["idempotency_key"]),
@@ -650,7 +748,211 @@ class TowerCheckpointStore:
             risk_level=str(row["risk_level"]),
             status=status_override or OrderStatus(str(row["status"])),
             created_at=float(row["created_at"]),
+            is_disruptive=bool(row["is_disruptive"]) if "is_disruptive" in columns else False,
+            lease_reused=bool(row["lease_reused"]) if "lease_reused" in columns else False,
         )
+
+    def complete_dispatch_order_atomic(
+        self,
+        order_id: str,
+        *,
+        followup_pending: bool | None = None,
+        waiting_demand: int = 0,
+        hold_while_followup_pending: bool = True,
+        min_hold_remaining_seconds: float = 0.0,
+    ) -> LeaseCompletionResult:
+        """Mark a committed order as completed and arbitrate its station's lease.
+
+        Completion frees the cluster slot in the common case.  When follow-on
+        steps for the *same* station are still pending, the slot may stay
+        protected for the station's in-progress recovery -- but only while the
+        lease still has TTL left and no other station is actively waiting for a
+        disruptive slot.  A waiting station always wins: holding a slot would
+        otherwise drag a station that is due for repair.
+
+        ``followup_pending`` defaults to the durable record of any other
+        committed disruptive order on the same NE; pass ``True`` when the next
+        step exists but is not yet ready, and ``False`` to force release.
+        """
+        now = time.time()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM dispatch_orders WHERE order_id = ?", (order_id,)
+                ).fetchone()
+                if row is None:
+                    raise OrderNotFoundError(f"Unknown dispatch order: {order_id}")
+
+                ne_id = str(row["ne_id"])
+                already_completed = str(row["status"]) == OrderStatus.COMPLETED.value
+                self._conn.execute(
+                    "UPDATE dispatch_orders SET status = ? WHERE order_id = ?",
+                    (OrderStatus.COMPLETED.value, order_id),
+                )
+
+                now = time.time()
+                self._expire_leases_unlocked(now)
+                lease_row = self._conn.execute(
+                    "SELECT * FROM ne_mutex_leases WHERE ne_id = ?", (ne_id,)
+                ).fetchone()
+                if lease_row is None:
+                    return self._finish_completion(
+                        row,
+                        LeaseArbitrationDecision(
+                            action=LeaseCompletionAction.RELEASE,
+                            ne_id=ne_id,
+                            order_id=order_id,
+                            reason="Station holds no active lease (already released or superseded)",
+                        ),
+                        released=False,
+                        now=now,
+                    )
+
+                # Pending follow-on steps are the other committed disruptive orders
+                # on the same NE that were staged after this one, whether from this
+                # session's seal batch or from another session continuing the station.
+                # Rows written before the is_disruptive column existed are recognized
+                # by their high/critical risk level.
+                pending_ids = tuple(
+                    str(p["order_id"])
+                    for p in self._conn.execute(
+                        "SELECT order_id FROM dispatch_orders "
+                        "WHERE ne_id = ? AND (is_disruptive = 1 OR risk_level IN ('high', 'critical')) "
+                        "AND status = ? AND order_id != ? "
+                        "AND (created_at, action_seq) > (?, ?) "
+                        "ORDER BY created_at ASC, action_seq ASC",
+                        (
+                            ne_id,
+                            OrderStatus.COMMITTED.value,
+                            order_id,
+                            float(row["created_at"]),
+                            int(row["action_seq"]),
+                        ),
+                    ).fetchall()
+                )
+                has_followup = bool(pending_ids) if followup_pending is None else bool(followup_pending)
+                remaining_ttl = float(lease_row["expires_at"]) - now
+                holds_lease = str(lease_row["order_id"]) == order_id
+
+                if not holds_lease:
+                    # A later step on this station already took the lease over; that
+                    # step protects the in-progress recovery now.
+                    return self._finish_completion(
+                        row,
+                        LeaseArbitrationDecision(
+                            action=LeaseCompletionAction.HOLD,
+                            ne_id=ne_id,
+                            order_id=order_id,
+                            reason=(
+                                "Station lease is held by successor order "
+                                f"{lease_row['order_id']}; this order's completion changes nothing"
+                            ),
+                            retained_pending_order_ids=pending_ids,
+                        ),
+                        released=False,
+                        now=now,
+                    )
+
+                if int(waiting_demand) > 0:
+                    self._conn.execute("DELETE FROM ne_mutex_leases WHERE ne_id = ?", (ne_id,))
+                    return self._finish_completion(
+                        row,
+                        LeaseArbitrationDecision(
+                            action=LeaseCompletionAction.RELEASE,
+                            ne_id=ne_id,
+                            order_id=order_id,
+                            reason=(
+                                "Other stations are waiting for a disruptive slot; releasing "
+                                "immediately instead of protecting pending follow-on steps"
+                            ),
+                            retained_pending_order_ids=pending_ids,
+                        ),
+                        released=True,
+                        now=now,
+                    )
+
+                if already_completed and followup_pending is None and has_followup:
+                    return self._finish_completion(
+                        row,
+                        LeaseArbitrationDecision(
+                            action=LeaseCompletionAction.HOLD,
+                            ne_id=ne_id,
+                            order_id=order_id,
+                            reason="Order already confirmed; pending follow-up keeps the hold unchanged",
+                            retained_pending_order_ids=pending_ids,
+                        ),
+                        released=False,
+                        now=now,
+                    )
+                if (
+                    hold_while_followup_pending
+                    and has_followup
+                    and remaining_ttl > float(min_hold_remaining_seconds)
+                ):
+                    return self._finish_completion(
+                        row,
+                        LeaseArbitrationDecision(
+                            action=LeaseCompletionAction.HOLD,
+                            ne_id=ne_id,
+                            order_id=order_id,
+                            reason=(
+                                "Follow-on steps for the same station are not ready yet; "
+                                f"holding the slot for {remaining_ttl:.3f}s to protect in-progress recovery"
+                            ),
+                            retained_pending_order_ids=pending_ids,
+                        ),
+                        released=False,
+                        now=now,
+                    )
+
+                self._conn.execute("DELETE FROM ne_mutex_leases WHERE ne_id = ?", (ne_id,))
+                reason = (
+                    "Completed order released its slot; follow-on steps remain pending "
+                    "but release policy frees the cluster quota"
+                    if has_followup
+                    else "Completed order released the NE lease and cluster slot"
+                )
+                return self._finish_completion(
+                    row,
+                    LeaseArbitrationDecision(
+                        action=LeaseCompletionAction.RELEASE,
+                        ne_id=ne_id,
+                        order_id=order_id,
+                        reason=reason,
+                        retained_pending_order_ids=pending_ids,
+                    ),
+                    released=True,
+                    now=now,
+                )
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def _finish_completion(
+        self,
+        row: sqlite3.Row,
+        decision: LeaseArbitrationDecision,
+        *,
+        released: bool,
+        now: float,
+    ) -> LeaseCompletionResult:
+        self._conn.execute("COMMIT")
+        return LeaseCompletionResult(
+            order=self._row_to_order(row, status_override=OrderStatus.COMPLETED),
+            action=decision.action,
+            released_lease=released,
+            decision=decision,
+            active_lease_count=self._count_active_leases_unlocked(now),
+        )
+
+    def _count_active_leases_unlocked(self, now_ts: float) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS cnt FROM ne_mutex_leases WHERE expires_at > ?",
+            (float(now_ts),),
+        ).fetchone()
+        return int(row["cnt"])
 
     def list_orders(self, session_id: str | None = None) -> list[DispatchOrderRecord]:
         with self._lock:
@@ -676,18 +978,31 @@ class TowerCheckpointStore:
         detail: str,
     ) -> QuarantineEntry:
         now = time.time()
-        raw_seed = f"{session_id}|{fault_code}|{byte_offset}|{now:.6f}|{raw_excerpt[:64]}"
-        entry_id = f"QR-{hashlib.sha256(raw_seed.encode('utf-8')).hexdigest()[:12]}"
         clipped_excerpt = raw_excerpt[:240]
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                # Several frames rejected within the same clock tick must all be
+                # recorded; derive a collision-free entry id from a sequence scoped
+                # to the record's own timestamp second.
+                tick = int(now)
+                existing = self._conn.execute(
+                    "SELECT COALESCE(MAX(entry_seq), 0) AS mx FROM quarantine_records "
+                    "WHERE entry_tick = ?",
+                    (tick,),
+                ).fetchone()
+                entry_seq = int(existing["mx"]) + 1
+                raw_seed = (
+                    f"{session_id}|{fault_code}|{byte_offset}|{tick}|{entry_seq}|"
+                    f"{clipped_excerpt}"
+                )
+                entry_id = f"QR-{hashlib.sha256(raw_seed.encode('utf-8')).hexdigest()[:12]}"
                 self._conn.execute(
                     """
                     INSERT INTO quarantine_records (
                         entry_id, session_id, ne_id, topology_version, fault_code,
-                        byte_offset, raw_excerpt, detail, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        byte_offset, raw_excerpt, detail, created_at, entry_tick, entry_seq
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         entry_id,
@@ -699,6 +1014,8 @@ class TowerCheckpointStore:
                         clipped_excerpt,
                         detail,
                         now,
+                        tick,
+                        entry_seq,
                     ),
                 )
                 self._conn.execute("COMMIT")

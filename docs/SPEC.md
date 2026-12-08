@@ -42,12 +42,20 @@
 1. `INJECTION_DETECTED`：参数或命令含命令注入或路径穿越特征。
 2. `STALE_TOPOLOGY_VERSION`：会话锁定的拓扑版本与当前活跃版本不一致。
 3. `UNKNOWN_NE` / `FORBIDDEN_COMMAND`：目标网元或命令不在锁定拓扑版本的白名单内。
-4. `NEIGHBOR_MUTEX_CONFLICT`：目标网元或其 Xn 邻区网元当前持有活跃的高危互斥租约。
-5. `CLUSTER_QUOTA_EXCEEDED`：集群内同时生效的高危动作数已达上限。
+4. `NEIGHBOR_MUTEX_CONFLICT`：目标网元的 Xn 邻区网元当前持有活跃的高危互斥租约。同一网元上由其他会话持有的租约不构成冲突——同站后续复位可在原子提交内接管该租约。
+5. `CLUSTER_QUOTA_EXCEEDED`：集群内同时生效的高危动作数（按不同站点计数）已达上限。接管本站既有租约不额外占用名额。
 6. `RF_PARAM_OUT_OF_RANGE`：`tx_power_dbm` 超出 `[10.0, 46.0]` 或 `tilt_deg` 超出 `[0.0, 15.0]`。
 7. `MISSING_ROLLBACK_PLAN`：高危动作未附带对应 `rollback_step`。
 
 幂等键格式：`<session_id>:<action_seq>:<sha256(canonical_action_json)[:16]>`。重复提交同幂等键返回既有工单编号，不重复占用邻区互斥租约。
+
+### 2.1 互斥租约生命周期
+
+- **同站沿用**：高危工单提交时，若本站已有活跃租约（无论该租约属于同一会话还是另一会话的同站后续复位），新工单直接接管该租约，旧工单转为 `ROLLED_BACK`；同一站点始终只持有一条租约。
+- **完工腾位**：工单确认完工（`complete`）后立即释放本站租约并归还集群名额，后续排队站点可获取名额。
+- **未就绪仲裁**：若完工时同一站点仍有排在后面的高危步骤尚未就绪，系统可保留租约（`HOLD`）以保护本站恢复中的状态；但只要存在其他站点正在等待名额（`waiting_demand > 0`），则立即释放（`RELEASE`），避免拖住待修站。保留期限不超过租约自身 TTL，到期自动回收。
+- **重复确认幂等**：对已完工工单重复确认只会返回既有结论，不会再次释放或误占名额。
+- **记录不丢失**：同一微秒内被拦下的多条指令各自生成唯一的隔离记录编号，逐条持久化，不因主键冲突丢弃。
 
 ## 3. CLI 接口规范
 
@@ -72,5 +80,6 @@
 - `POST /api/v1/sessions`：为指定基站网元开启自愈流会话并锁定当前拓扑版本。
 - `POST /api/v1/sessions/<session_id>/chunks`：追加流式 SSE 文本或 Base64 字节分块，即时返回早吐诊断与隔离事件。
 - `POST /api/v1/sessions/<session_id>/finish`：结束流、处理 EOF 并返回全部早吐记录、落盘工单与隔离记录。
+- `POST /api/v1/sessions/<session_id>/orders/<order_id>/complete`：确认指定工单完工并返回租约裁决。请求体可含 `followup_pending`（布尔，缺省则依据同批次未确认步骤判定）与 `waiting_demand`（整数，表示正在等待名额的站点数）；响应含 `completion.action`（`RELEASE` / `HOLD`）、`completion.released_lease`、`completion.active_lease_count` 与 `pending_followup_orders`。未知工单返回 `404`。
 - `GET /api/v1/orders`：分页/全量查询已落盘安全下发工单及活跃互斥租约。
 - `GET /api/v1/quarantine`：查询隔离库记录。

@@ -19,6 +19,14 @@ class OrderStatus(str, Enum):
     COMMITTED = "COMMITTED"
     DEDUPLICATED = "DEDUPLICATED"
     ROLLED_BACK = "ROLLED_BACK"
+    COMPLETED = "COMPLETED"
+
+
+class LeaseCompletionAction(str, Enum):
+    """Outcome of the completion-time lease arbitration."""
+
+    RELEASE = "RELEASE"
+    HOLD = "HOLD"
 
 
 class CheckpointDbError(Exception):
@@ -43,6 +51,52 @@ class SessionNotFoundError(CheckpointDbError):
 
 class MutexLeaseConflictError(CheckpointDbError):
     """Raised when a target NE or its Xn neighbor already holds a disruptive lease."""
+
+
+class OrderNotFoundError(CheckpointDbError):
+    """Raised when a dispatch order referenced for completion does not exist."""
+
+
+@dataclass(frozen=True)
+class LeaseArbitrationDecision:
+    """Bounded result of completing one order while other steps are still pending."""
+
+    action: LeaseCompletionAction
+    ne_id: str
+    order_id: str | None
+    reason: str
+    preempted_order_id: str | None = None
+    retained_pending_order_ids: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "action": self.action.value,
+            "ne_id": self.ne_id,
+            "order_id": self.order_id,
+            "reason": self.reason,
+            "preempted_order_id": self.preempted_order_id,
+            "retained_pending_order_ids": list(self.retained_pending_order_ids),
+        }
+
+
+@dataclass(frozen=True)
+class LeaseCompletionResult:
+    """Result of marking a committed order as successfully completed."""
+
+    order: DispatchOrderRecord
+    action: LeaseCompletionAction
+    released_lease: bool
+    decision: LeaseArbitrationDecision
+    active_lease_count: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "order": self.order.to_dict(),
+            "action": self.action.value,
+            "released_lease": self.released_lease,
+            "decision": self.decision.to_dict(),
+            "active_lease_count": self.active_lease_count,
+        }
 
 
 @dataclass(frozen=True)
@@ -121,6 +175,8 @@ class DispatchOrderRecord:
     risk_level: str
     status: OrderStatus
     created_at: float
+    is_disruptive: bool = False
+    lease_reused: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -136,6 +192,8 @@ class DispatchOrderRecord:
             "risk_level": self.risk_level,
             "status": self.status.value,
             "created_at": self.created_at,
+            "is_disruptive": self.is_disruptive,
+            "lease_reused": self.lease_reused,
         }
 
 

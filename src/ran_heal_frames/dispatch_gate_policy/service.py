@@ -18,6 +18,7 @@ from ran_heal_frames.ne_conflict_checker.contracts import ConflictCode
 from ran_heal_frames.ne_conflict_checker.service import NeConflictChecker
 from ran_heal_frames.tower_checkpoint_db.contracts import (
     DispatchOrderRecord,
+    LeaseCompletionResult,
     MutexLeaseConflictError,
     SessionState,
     TopologyDriftError,
@@ -26,6 +27,7 @@ from ran_heal_frames.tower_checkpoint_db.service import TowerCheckpointStore
 
 from .contracts import (
     EarlyEmitEvent,
+    GateCompletionReport,
     GateConfig,
     GateDecisionKind,
     GateSessionReport,
@@ -44,6 +46,8 @@ class _SessionGateBuffer:
     committed_orders: list[DispatchOrderRecord] = field(default_factory=list)
     quarantined: list[VaultRecord] = field(default_factory=list)
     invalidated: bool = False
+    # Steps of this seal batch that are committed but not confirmed nor listed as pending.
+    unconfirmed_seal_orders: list[str] = field(default_factory=list)
 
 
 class DispatchGatePolicy:
@@ -349,6 +353,11 @@ class DispatchGatePolicy:
                     batch_disruptive_nes.add(plan.ne_id)
 
         buf.buffered_actions.clear()
+        if committed:
+            # A later same-station step can only proceed by taking the lease over,
+            # so only the last disruptive step of the batch can still keep it alive.
+            offer = [order.order_id for order in committed if order.is_disruptive]
+            buf.unconfirmed_seal_orders = offer[-1:]
         if self._store.is_session_topology_current(buf.session_id):
             self._store.advance_watermark(
                 buf.session_id,
@@ -367,6 +376,46 @@ class DispatchGatePolicy:
             quarantined=tuple(quarantined),
             buffered_pending_count=0,
         )
+
+    def complete_order(
+        self,
+        session_id: str,
+        order_id: str,
+        *,
+        followup_pending: bool | None = None,
+        waiting_demand: int = 0,
+    ) -> GateCompletionReport:
+        """Confirm a committed order finished and let the system arbitrate its lease.
+
+        Confirming a step frees the cluster slot unless the station's next step
+        is still pending and no other station is waiting for a disruptive slot.
+        Within a seal batch only the last disruptive step can still keep the
+        lease alive, so confirming earlier steps hands the slot over and never
+        silently strands the batch; repeating a confirmation is idempotent.
+        """
+        buf = self._require_session(session_id)
+        if followup_pending is None:
+            # A later step of the same seal batch that is still unconfirmed means
+            # the station's follow-on work is not ready yet.
+            followup_pending = any(
+                oid != order_id for oid in buf.unconfirmed_seal_orders
+            )
+        result = self._store.complete_dispatch_order_atomic(
+            order_id,
+            followup_pending=followup_pending,
+            waiting_demand=int(waiting_demand),
+            hold_while_followup_pending=self.config.hold_lease_for_pending_followup,
+            min_hold_remaining_seconds=self.config.min_hold_remaining_seconds,
+        )
+        if order_id in buf.unconfirmed_seal_orders:
+            buf.unconfirmed_seal_orders.remove(order_id)
+        return GateCompletionReport(session_id=session_id, completion=result)
+
+    def pending_followup_orders(self, session_id: str) -> tuple[str, ...]:
+        buf = self._sessions.get(session_id)
+        if buf is None:
+            return ()
+        return tuple(buf.unconfirmed_seal_orders)
 
     def _commit_single_plan(
         self,

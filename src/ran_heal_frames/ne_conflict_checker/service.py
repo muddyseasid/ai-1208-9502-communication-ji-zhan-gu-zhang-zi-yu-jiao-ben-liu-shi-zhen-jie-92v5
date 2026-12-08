@@ -191,18 +191,18 @@ class NeConflictChecker:
         findings: list[ConflictFinding],
     ) -> None:
         neighbors = set(topo.neighbors_of(plan.ne_id))
-        watched = {plan.ne_id} | neighbors
 
+        # A lease on the plan's own NE held by another session does not block:
+        # same-station continuation takes over the lease inside the atomic commit.
         for lease in leases:
             if lease.session_id == plan.session_id:
                 continue
-            if lease.ne_id in watched:
-                relation = "same NE" if lease.ne_id == plan.ne_id else "Xn neighbor"
+            if lease.ne_id in neighbors:
                 self._add(
                     findings,
                     ConflictCode.NEIGHBOR_MUTEX_CONFLICT,
                     f"Disruptive {plan.command} on {plan.ne_id} blocked by active lease on "
-                    f"{relation} {lease.ne_id} (order {lease.order_id})",
+                    f"Xn neighbor {lease.ne_id} (order {lease.order_id})",
                     blocking_ne=lease.ne_id,
                     blocking_order_id=lease.order_id,
                 )
@@ -226,9 +226,13 @@ class NeConflictChecker:
         pending_batch_nes: set[str],
         findings: list[ConflictFinding],
     ) -> None:
+        # Slot occupancy counts distinct stations. A lease another session holds on
+        # the very same NE is the slot this plan would take over, so it must not be
+        # double-counted against the ceiling.
         occupied_nes = {lease.ne_id for lease in leases if lease.session_id != plan.session_id}
         occupied_nes.update(pending_batch_nes)
-        if plan.ne_id not in occupied_nes and len(occupied_nes) >= topo.max_cluster_disruptive:
+        occupied_nes.discard(plan.ne_id)
+        if len(occupied_nes) >= topo.max_cluster_disruptive:
             self._add(
                 findings,
                 ConflictCode.CLUSTER_QUOTA_EXCEEDED,
